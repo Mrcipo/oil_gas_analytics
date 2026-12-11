@@ -1,278 +1,94 @@
-# Oil & Gas Analytics
+# Oil & Gas Analytics — Per-Well Production Monitoring and Forecast
 
 🌐 **English** · [Español](README.es.md)
 
 [![CI](https://github.com/Mrcipo/oil_gas_analytics/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrcipo/oil_gas_analytics/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-4169E1?logo=postgresql&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
-![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-FF4B4B?logo=streamlit&logoColor=white)
-![XGBoost](https://img.shields.io/badge/XGBoost-Forecasting-EC6C00)
+![XGBoost](https://img.shields.io/badge/XGBoost-forecast-EB5E28)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
 
-End-to-end Data Engineering, Analytics and Forecasting project for oil and gas production in Argentina, fully dockerized.
+## Executive summary
 
-It combines:
+An operator with hundreds of wells needs to know which ones are still worth running, how efficiently each field operates and how much each well will produce next month. This project loads Argentina's public well-level production data into a PostgreSQL star schema, exposes the operational KPIs as SQL views (uptime, water cut, Pareto by basin, gas-oil ratio), and forecasts monthly oil per well with XGBoost. The forecast is only shown for wells that are still active, and a Streamlit dashboard flags wells below break-even for a given barrel price.
 
-- a reproducible ETL pipeline
-- a PostgreSQL data warehouse with a star schema
-- business metrics for BI
-- a per-well forecasting model with XGBoost
-- a FastAPI service
-- an operational Streamlit dashboard
-- analytical and modeling notebooks
-
-## Goal
-
-Build a portfolio-ready solution for monitoring and analyzing production per well, focused on:
-
-- ingestion and normalization of public energy data
-- analytical modeling with a star schema
-- exploitation through SQL views
-- forecasting conditioned on the well's operating status
-- serving results through an API and a dashboard
-
-## Architecture
+## Architecture and data flow
 
 ```mermaid
 flowchart LR
-    A[Energy open data portal<br/>yearly files] --> B[ETL<br/>cleaning and standardization]
-    B --> C[(PostgreSQL<br/>star schema)]
-    C --> D[Business views<br/>SQL]
-    C --> E[Forecast scoring<br/>XGBoost per well]
-    D --> F[Streamlit dashboard]
-    E --> F
-    D --> G[FastAPI]
-    E --> G
-    C --> H[JupyterLab notebooks]
+    A[datos.energia.gob.ar<br/>yearly CSV per well] --> B[ETL in Python<br/>src/extraction · src/transformation]
+    B --> V[Validation<br/>src/validation/data_quality.py]
+    V --> C[(PostgreSQL 15<br/>star schema)]
+    C --> D[7 business views<br/>sql/business_metrics.sql]
+    C --> F[Temporal features<br/>lags · rolling · zero streak]
+    F --> M[XGBoost per-well forecast<br/>+ operating-status rules]
+    D --> S[Streamlit dashboard]
+    M --> S
+    D --> API[FastAPI]
+    M --> API
 ```
 
-Main flow:
+- **Source:** yearly production files from the Energy Secretariat open-data portal (`src/extraction/extract_data.py`, CKAN API).
+- **Ingestion and cleaning:** `src/main.py` runs extraction, transformation and validation, then loads PostgreSQL (`src/database/`).
+- **Storage:** star schema with `fact_produccion` and `dim_empresa`, `dim_geografia`, `dim_pozo`, `dim_tiempo` (`sql/002_star_schema.sql`).
+- **Transformation:** SQL views for business KPIs; Python features in `src/features/temporal_features.py`.
+- **Model and consumption:** XGBoost model saved at `notebooks/models/xgboost_declinacion_v1.json`, served by FastAPI (`api/main.py`) and Streamlit (`app.py`).
 
-1. Yearly ETL from the Energy open data portal.
-2. Cleaning and standardization in Python.
-3. Incremental load into PostgreSQL.
-4. Star schema modeling.
-5. Business views exposed in SQL.
-6. Per-well forecast scoring.
-7. Consumption from FastAPI, Streamlit and notebooks.
+## Key technical decisions
 
-Docker services:
+- **No data leakage in features or validation.** Lags are computed per well (`groupby(id_pozo).shift(n)`) and rolling statistics use `shift(1)` before the window, so month *t* never sees its own value. The model is validated with `TimeSeriesSplit` (5 folds) on data sorted by date, not with a random split.
+- **Operating status separated from the forecast.** A well with zero production now and in lags 1 and 3 is marked `Inactivo` (`src/domain/operational_rules.py`). The raw model output is kept, but the final forecast is hidden and the reason is shown, instead of predicting oil from a shut-in well.
+- **Star schema in PostgreSQL** so the same facts can be sliced by basin, province, field, company, well and month from SQL, BI or the API.
+- **Data-quality gate before loading.** Negative `prod_pet` values and duplicate `(id_pozo, fecha)` rows are rejected.
+- **Containerized and safe by default.** Docker Compose runs PostgreSQL, FastAPI, JupyterLab and Streamlit; the ETL sits behind the `etl` profile so it never reloads data by accident. The SQL in `sql/` runs automatically when the database is created.
+- **Tests in CI.** 8 pytest tests cover lag generation without mixing wells, the zero-streak counter, the inactive-well rule and the validation checks.
 
-- `db`: PostgreSQL 15 on `localhost:5437`
-- `api_service`: FastAPI on `localhost:8000`
-- `notebook`: JupyterLab on `localhost:8888`
-- `streamlit`: operational dashboard on `localhost:8501`
-- `etl_service`: ETL pipeline under the `etl` profile for explicit runs
+## Results / business insights
 
-## Tech Stack
+What the project delivers once the data is loaded:
 
-`Python` · `pandas` · `SQLAlchemy` · `psycopg` · `PostgreSQL` · `FastAPI` · `Streamlit` · `XGBoost` · `scikit-learn` · `pytest` · `Docker Compose` · `JupyterLab`
+| Question | Delivered by |
+|---|---|
+| Which wells concentrate production in each basin? | `vw_pareto_pozos_cuenca_detalle`, `vw_pareto_pozos_cuenca_resumen` |
+| How efficiently does each company operate each field? | `vw_uptime_mensual_empresa_yacimiento` (effective days / available days) |
+| Which wells are maturing? | `vw_water_cut_mensual_pozo` (water / (water + oil)) |
+| How do secondary recovery, GOR and yearly profitability evolve? | `vw_recuperacion_secundaria_mensual`, `vw_gor_empresa_anual`, `vw_rentabilidad_cuenca_anual` |
+| How much will an active well produce next month? | `GET /predict/{pozo_id}` and the Real vs Predicted chart |
+| Which wells are below break-even? | Streamlit sidebar: barrel price and fixed OPEX → threshold in bbl and estimated margin per well |
 
-## Project Structure
+> **Note:** the notebooks in the repo are saved without outputs, so no model metrics (RMSE, MAE, R²) are published here yet. Run `notebooks/03_forecasting_declinacion.ipynb` to get the cross-validation results per fold.
 
-- `api/`: FastAPI backend
-- `config/`: environment variables
-- `data/`: raw, processed and external data
-- `docker/`: auxiliary Dockerfiles
-- `notebooks/`: analysis, executive dashboard and forecasting
-- `sql/`: DDL initialization and business views
-- `src/`: ETL, features, domain and validations
-- `tests/`: unit tests with pytest
-- `app.py`: Streamlit dashboard
-- `docker-compose.yml`: stack orchestration
+## Run it locally
 
-## Getting Started
-
-1. Create the environment file:
+Prerequisites: Docker Desktop.
 
 ```bash
+git clone https://github.com/Mrcipo/oil_gas_analytics.git
+cd oil_gas_analytics
 cp config/.env.example config/.env
-```
 
-2. Start the main services:
-
-```bash
+# Database, API, JupyterLab and dashboard
 docker compose up -d --build db api_service notebook streamlit
-```
 
-Available services:
-
-- API: `http://localhost:8000`
-- Streamlit: `http://localhost:8501`
-- JupyterLab: `http://localhost:8888`
-- PostgreSQL: `localhost:5437`
-
-## ETL
-
-The ETL does not start by default. It is configured under a Compose `profile` to avoid accidental pipeline reloads.
-
-Run the ETL manually:
-
-```bash
+# Load the data (explicit, under the "etl" profile)
 docker compose --profile etl up etl_service
-```
 
-Run the ETL in the background:
-
-```bash
-docker compose --profile etl up -d etl_service
-```
-
-## Data Model
-
-The project uses a PostgreSQL star schema with:
-
-- `fact_produccion`
-- `dim_empresa`
-- `dim_geografia`
-- `dim_pozo`
-- `dim_tiempo`
-
-This enables analysis by basin, province, field, company, well and date.
-
-## Business Views
-
-`sql/business_metrics.sql` creates views for analytical consumption and dashboards:
-
-- `vw_rentabilidad_cuenca_anual`
-- `vw_uptime_mensual_empresa_yacimiento`
-- `vw_recuperacion_secundaria_mensual`
-- `vw_water_cut_mensual_pozo`
-- `vw_gor_empresa_anual`
-- `vw_pareto_pozos_cuenca_detalle`
-- `vw_pareto_pozos_cuenca_resumen`
-
-## Per-Well Forecasting
-
-The forecast uses an `XGBoost Regressor` with temporal features derived from monthly production per well.
-
-Main features:
-
-- `target_lag_1`, `target_lag_3`, `target_lag_6`
-- `target_roll_mean_6`, `target_roll_std_6`
-- `edad_pozo_meses`
-- `streak_ceros`
-- one-hot reservoir variables
-
-### Conceptual improvement
-
-The pipeline was refactored to separate two distinct problems:
-
-1. `estado_operativo`: determine whether the well is still active
-2. productive forecast: estimate how much it would produce only if it remains active
-
-Key outputs:
-
-- `pred_prod_pet_modelo`: raw model output
-- `estado_operativo`: `Activo` / `Inactivo`
-- `pred_prod_pet_final`: final forecast usable in the UI
-- `prediccion_confiable`: reliability flag
-
-Current operating rule: a well is considered `Inactivo` when `prod_pet == 0`, `target_lag_1 == 0` and `target_lag_3 == 0`. In that case the forecast is hidden in the UI, the predicted line is not drawn in the chart, and the reason is shown to the user.
-
-## Streamlit Dashboard
-
-`app.py` lets you:
-
-- view operational KPIs
-- explore the well inventory
-- filter by basin and company
-- check the operating status of a well
-- see the forecast only when it applies
-- analyze a single well in a Real vs Predicted chart
-
-It also includes economic parameters in the sidebar, prediction status, operating status, the reason behind the forecast, and logic to hide unreliable predictions.
-
-> 📷 **Screenshot pending.** The dashboard needs the production data from
-> [datos.energia.gob.ar](http://datos.energia.gob.ar/) loaded in PostgreSQL, so no capture is included
-> yet. To add one: run the pipeline, start `streamlit run app.py`, and save the capture as
-> `docs/dashboard.png`.
-<!-- TODO: replace the note above with ![Streamlit dashboard](docs/dashboard.png) -->
-
-## FastAPI
-
-Available endpoints:
-
-- `GET /health`
-- `GET /runs`
-- `GET /metrics/{cuenca}`
-- `GET /predict/{pozo_id}`
-
-Examples:
-
-```bash
-curl http://localhost:8000/health
-curl http://localhost:8000/metrics/Neuquina
-curl http://localhost:8000/predict/132
-```
-
-## Notebooks
-
-- `notebooks/02_executive_dashboard.ipynb`
-- `notebooks/03_forecasting_declinacion.ipynb`
-
-They cover executive metrics, analytical visualization, temporal feature engineering, model training and validation, and feature importance analysis.
-
-## Tests
-
-The project has a unit test suite with `pytest`, focused on critical and reusable logic:
-
-- `tests/test_temporal_features.py`
-- `tests/test_operational_rules.py`
-- `tests/test_data_quality.py`
-
-Coverage:
-
-- correct lag generation
-- series from different wells are never mixed
-- `streak_ceros` calculation
-- inactive-well rule
-- forecast conditioned on operating status
-- validation of negative `prod_pet` values
-- validation of duplicates by `(id_pozo, fecha)`
-
-Run the tests:
-
-```bash
+# Tests
 docker compose exec -T streamlit python -m pytest /workspace/tests -v
 ```
 
-Tests also run on every push through GitHub Actions.
+| Service | URL |
+|---|---|
+| Streamlit dashboard | http://localhost:8501 |
+| FastAPI (`/health`, `/runs`, `/metrics/{cuenca}`, `/predict/{pozo_id}`) | http://localhost:8000 |
+| JupyterLab | http://localhost:8888 |
+| PostgreSQL | localhost:5437 |
 
-## Data Quality
+Example: `curl http://localhost:8000/metrics/Neuquina`
 
-A reusable validation for production datasets (`src/validation/data_quality.py`) that rejects:
+## Dashboard
 
-- `prod_pet < 0`
-- duplicates in `(id_pozo, fecha)`
-
-## Business Findings
-
-- production is concentrated in a small subset of wells
-- recent lags explain a large part of production dynamics
-- `water cut` is useful to detect mature assets
-- `uptime` helps monitor operational efficiency
-- separating operating status from productive forecast improves business consistency
-
-## Current Status
-
-The project can already:
-
-- start the database and services with Docker
-- run the ETL manually
-- serve metrics through the API
-- monitor wells from Streamlit
-- run unit tests
-- run notebooks on the same reproducible environment
-
-## Next Steps
-
-- retrain the model explicitly including `streak_ceros` and `estado_operativo`
-- extend test coverage to the ETL and SQL
-- version the forecasting models
-- improve dashboard performance with more pre-aggregations
+[INSERTAR CAPTURA/GIF DEL DASHBOARD AQUÍ]
 
 ## License
 
